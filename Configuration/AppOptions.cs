@@ -101,6 +101,9 @@ namespace JacRed.Configuration
 
         public bool syncsport = true;
 
+        /// <summary>Не записывать в FileDB релизы, у которых из типов только sport (краулеры и sync).</summary>
+        public bool dropsport = false;
+
         public bool syncspidr = true;
 
         public int maxreadfile = 200;

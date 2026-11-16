@@ -44,6 +44,8 @@ namespace JacRed.Application.Dev
 
         public object RemoveNullValues() => _cleanup.RemoveNullValues();
 
+        public object RemoveSport() => _cleanup.RemoveSport();
+
         public object RemoveBucket(string key, string migrateName = null, string migrateOriginalname = null) =>
             _cleanup.RemoveBucket(key, migrateName, migrateOriginalname);
 

@@ -48,10 +48,61 @@ namespace JacRed.Infrastructure.Persistence
         }
         #endregion
 
+        #region Sport
+        /// <summary>Типы релиза — только sport. Смешанные (sport + documovie и т.п.) не считаются.</summary>
+        public static bool IsSportOnly(string[] types)
+        {
+            if (types == null)
+                return false;
+
+            bool sport = false;
+            foreach (string type in types)
+            {
+                if (type == null)
+                    continue;
+                if (!string.Equals(type, "sport", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                sport = true;
+            }
+
+            return sport;
+        }
+
+        /// <summary>
+        /// Удаляет из бакета записи, подходящие под match. Если бакет опустел — убирает ключ
+        /// из masterDb и удаляет shard-файл (пустой бакет не перезаписывается при Dispose,
+        /// и старый файл иначе вернул бы удалённые записи при следующем открытии).
+        /// </summary>
+        internal int RemoveWhere(Func<TorrentDetails, bool> match, out bool emptied)
+        {
+            lock (_dbLock)
+            {
+                var urls = Database.Where(kv => kv.Value != null && match(kv.Value)).Select(kv => kv.Key).ToList();
+                foreach (string url in urls)
+                    Database.Remove(url);
+
+                emptied = urls.Count > 0 && Database.Count == 0;
+                if (urls.Count > 0)
+                    savechanges = true;
+
+                if (emptied)
+                {
+                    RemoveKeyFromMasterDb(fdbkey);
+                    try { File.Delete(pathDb(fdbkey)); } catch { }
+                }
+
+                return urls.Count;
+            }
+        }
+        #endregion
+
         #region AddOrUpdate
 
         public void AddOrUpdate(TorrentBaseDetails torrent)
         {
+            if (AppInit.conf.dropsport && IsSportOnly(torrent.types))
+                return;
+
             lock (_dbLock)
             {
                 AddOrUpdateCore(torrent);

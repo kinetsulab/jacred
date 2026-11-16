@@ -71,6 +71,7 @@ GET /dev/UpdateSearchName
 | `GET /dev/FixBitruNames` | Нормализация названий Bitru |
 | `GET /dev/FixRudubRelased` | Проставить год Rudub из названия/даты загрузки и починить обрезанные originalname |
 | `GET /dev/RemoveNullValues` | Удаление `null`-значений из JSON |
+| `GET /dev/RemoveSport` | Удалить релизы, у которых из типов только `sport` (смешанные остаются), и опустевшие ключи; masterDb сохраняется один раз |
 | `GET /dev/RemoveBucket?key=...` | Удалить бакет из FileDB (опционально с миграцией имён) |
 | `GET /dev/FixEmptySearchFields` | Заполнить пустые search-поля |
 | `GET /dev/MigrateAnilibertyUrls` | Обновить старые URL Aniliberty |

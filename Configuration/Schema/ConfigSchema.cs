@@ -55,6 +55,7 @@ namespace JacRed.Configuration.Schema
                         Field("synctrackers", "stringList", "Sync трекеры", "Трекеры для синхронизации с удалённым JacRed", enumValues: KnownTrackerSlugs.OrderBy(x => x).ToArray()),
                         Field("disable_trackers", "stringList", "Отключённые трекеры", "Трекеры, которые не должны работать на этом инстансе", enumValues: KnownTrackerSlugs.OrderBy(x => x).ToArray()),
                         Field("syncsport", "bool", "Sync sport", null),
+                        Field("dropsport", "bool", "Не сохранять спорт", "Релизы только с типом sport не записываются в базу (краулеры и sync)"),
                         Field("syncspidr", "bool", "Sync spidr", null),
                         Field("timeSync", "int", "Интервал sync (мин)", null, min: 1),
                         Field("timeSyncSpidr", "int", "Интервал sync spidr (мин)", null, min: 1),

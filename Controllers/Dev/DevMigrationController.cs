@@ -21,6 +21,8 @@ namespace JacRed.Controllers.Dev
 
         public JsonResult RemoveNullValues() => Json(_migrationService.RemoveNullValues());
 
+        public JsonResult RemoveSport() => Json(_migrationService.RemoveSport());
+
         public JsonResult RemoveBucket(string key, string migrateName = null, string migrateOriginalname = null) =>
             Json(_migrationService.RemoveBucket(key, migrateName, migrateOriginalname));
 

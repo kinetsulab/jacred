@@ -43,6 +43,38 @@ namespace JacRed.Application.Dev.Migrations
 
         }
 
+        /// <summary>
+        /// Удаляет релизы, у которых из типов только sport. Релиз со смешанными типами
+        /// (sport + documovie и т.п.) остаётся. Опустевшие ключи убираются из masterDb,
+        /// masterDb сохраняется один раз в конце. Повторный запуск ничего не меняет.
+        /// </summary>
+        public RemoveSportReport RemoveSport() =>
+            RemoveSport(FileDB.masterDb.ToArray().Select(item => item.Key), FileDB.SaveChangesToFile);
+
+        internal RemoveSportReport RemoveSport(IEnumerable<string> keys, System.Action saveMasterDb)
+        {
+            var report = new RemoveSportReport { ok = true };
+
+            foreach (string key in keys)
+            {
+                using (var fdb = FileDB.OpenWrite(key))
+                {
+                    int removed = fdb.RemoveWhere(t => FileDB.IsSportOnly(t.types), out bool emptied);
+                    if (removed == 0)
+                        continue;
+
+                    report.removedTorrents += removed;
+                    report.affectedBuckets++;
+                    if (emptied)
+                        report.removedKeys++;
+                }
+            }
+
+            saveMasterDb();
+            TryRebuildFastDb();
+            return report;
+        }
+
         public object RemoveBucket(string key, string migrateName = null, string migrateOriginalname = null)
         {
 
@@ -245,5 +277,13 @@ namespace JacRed.Application.Dev.Migrations
             };
 
         }
+    }
+
+    public sealed class RemoveSportReport
+    {
+        public bool ok { get; set; }
+        public int removedTorrents { get; set; }
+        public int removedKeys { get; set; }
+        public int affectedBuckets { get; set; }
     }
 }
