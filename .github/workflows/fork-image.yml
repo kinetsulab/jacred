@@ -1,6 +1,6 @@
 name: fork image
 
-# Образ форка: ghcr.io/kirillvoronin/jacred:<тег>. Сборки upstream привязаны к jacred-fdb/jacred.
+# Образ форка: ghcr.io/<владелец репозитория>/jacred:<тег> (kinetsulab с переезда репозитория). Сборки upstream привязаны к jacred-fdb/jacred.
 on:
   push:
     tags: ["v*-forums*"]
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'kirillvoronin/jacred'
+    if: github.repository == 'kinetsulab/jacred' || github.repository == 'kirillvoronin/jacred'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -35,6 +35,6 @@ jobs:
           platforms: linux/amd64
           push: true
           build-args: JACRED_VERSION=${{ github.ref_name }}
-          tags: ghcr.io/kirillvoronin/jacred:${{ github.ref_name }}
+          tags: ghcr.io/${{ github.repository_owner }}/jacred:${{ github.ref_name }}
 
       - run: echo "digest ${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
