@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
@@ -30,12 +31,22 @@ namespace JacRed.Infrastructure.Networking
             public DateTime LastProbe;
         }
 
+        enum SessionState
+        {
+            Closed,
+            Alive,
+            Unknown
+        }
+
         sealed class BrowserSession
         {
             public readonly string Name;
             public readonly string SolverUrl;
             public readonly SemaphoreSlim Gate = new(1, 1);
-            public bool Alive;
+            public SessionState State;
+            public bool HoldsSlot;
+            public bool MayAppearLater;
+            public int FailedDestroys;
             public DateTime LastUse = DateTime.MinValue;
             public int ConsecutiveBrowserTimeouts;
 
@@ -44,6 +55,8 @@ namespace JacRed.Infrastructure.Networking
                 Name = name;
                 SolverUrl = solverUrl ?? "";
             }
+
+            public bool Occupied => HoldsSlot || State != SessionState.Closed;
         }
 
         static readonly ConcurrentDictionary<string, GuardState> _guarded = new(StringComparer.OrdinalIgnoreCase);
@@ -51,7 +64,16 @@ namespace JacRed.Infrastructure.Networking
 
         static readonly AsyncLocal<bool> _crawlLane = new();
 
+        const int MaxFailedDestroys = 3;
+
+        static readonly object _slotLock = new();
+
         static Timer _idleTimer;
+
+        static TimeSpan IdleTick = TimeSpan.FromMinutes(1);
+        static TimeSpan SlotWait = TimeSpan.FromSeconds(120);
+        static TimeSpan SlotPoll = TimeSpan.FromMilliseconds(100);
+        static TimeSpan DestroyTimeout = TimeSpan.FromSeconds(60);
 
         /// <summary>
         /// Route FlareSolverr calls to <c>flaresolverr.crawlUrl</c> (ParseAll / UpdateTasks / ParseLatest).
@@ -87,7 +109,7 @@ namespace JacRed.Infrastructure.Networking
         {
             public readonly string Url;
             public readonly int MaxTimeoutMs;
-            public readonly int SessionIdleMinutes;
+            public readonly int MaxSessions;
             public readonly int BrowserTimeoutRetries;
             public readonly int RecycleAfterTimeouts;
             public readonly int GuardedHours;
@@ -102,7 +124,7 @@ namespace JacRed.Infrastructure.Networking
             {
                 Url = url;
                 MaxTimeoutMs = c.maxTimeoutMs;
-                SessionIdleMinutes = c.sessionIdleMinutes;
+                MaxSessions = Math.Max(0, c.maxSessions);
                 BrowserTimeoutRetries = Math.Max(0, c.browserTimeoutRetries);
                 RecycleAfterTimeouts = Math.Max(1, c.recycleAfterTimeouts);
                 GuardedHours = c.guardedHours;
@@ -140,8 +162,11 @@ namespace JacRed.Infrastructure.Networking
         {
             string name = SessionNameFor(host);
             string url = Conf.Url ?? "";
-            return _sessions.GetOrAdd(SessionKey(url, name), _ => new BrowserSession(name, url));
+            return SessionFor(url, name);
         }
+
+        static BrowserSession SessionFor(string solverUrl, string name)
+            => _sessions.GetOrAdd(SessionKey(solverUrl, name), _ => new BrowserSession(name, solverUrl));
 
         #region признак «хост за проверкой»
 
@@ -281,10 +306,11 @@ namespace JacRed.Infrastructure.Networking
             }
 
             var session = SessionForHost(host);
+            var slotDeadline = DateTime.UtcNow + SlotWait;
             await session.Gate.WaitAsync();
             try
             {
-                if (!session.Alive && !await CreateSessionAsync(conf, session))
+                if (!await EnsureSessionAsync(conf, session, slotDeadline))
                     return null;
 
                 var (outcome, html, failMessage) = await RequestWithTimeoutRetriesAsync(
@@ -293,13 +319,13 @@ namespace JacRed.Infrastructure.Networking
                 if (outcome == FetchOutcome.Ok)
                 {
                     session.ConsecutiveBrowserTimeouts = 0;
-                    TouchSession(conf, session);
+                    TouchSession(session);
                     return html;
                 }
 
                 if (outcome == FetchOutcome.PageFailed)
                 {
-                    TouchSession(conf, session);
+                    TouchSession(session);
                     return null;
                 }
 
@@ -314,7 +340,7 @@ namespace JacRed.Infrastructure.Networking
                     {
                         JacRedLog.Warning(JacRedLogCategories.Host,
                             $"{host}: FlareSolverr browser timeout ({session.ConsecutiveBrowserTimeouts}/{conf.RecycleAfterTimeouts}) — сессию оставляем, caller ретраит");
-                        TouchSession(conf, session);
+                        TouchSession(session);
                         return null;
                     }
 
@@ -327,10 +353,10 @@ namespace JacRed.Infrastructure.Networking
                         $"{host}: FlareSolverr session recycle — {failMessage}");
                 }
 
-                await DestroySessionAsync(conf, session);
+                MarkForReplacement(session);
                 session.ConsecutiveBrowserTimeouts = 0;
 
-                if (!await CreateSessionAsync(conf, session))
+                if (!await EnsureSessionAsync(conf, session, slotDeadline))
                     return null;
 
                 (outcome, html, failMessage) = await RequestWithTimeoutRetriesAsync(
@@ -340,14 +366,14 @@ namespace JacRed.Infrastructure.Networking
                 {
                     session.ConsecutiveBrowserTimeouts = 0;
                     JacRedLog.Warning(JacRedLogCategories.Host, $"{host}: session recycled, OK");
-                    TouchSession(conf, session);
+                    TouchSession(session);
                     return html;
                 }
 
                 if (IsBrowserTimeoutMessage(failMessage))
                     session.ConsecutiveBrowserTimeouts = 1;
 
-                TouchSession(conf, session);
+                TouchSession(session);
                 return null;
             }
             catch (Exception ex)
@@ -358,6 +384,7 @@ namespace JacRed.Infrastructure.Networking
             finally
             {
                 ReleaseRenew(host);
+                ReleaseSlot(session);
                 session.Gate.Release();
             }
         }
@@ -597,14 +624,15 @@ namespace JacRed.Infrastructure.Networking
                 return;
 
             var session = SessionForHost(host);
+            var slotDeadline = DateTime.UtcNow + SlotWait;
             await session.Gate.WaitAsync();
             try
             {
                 JacRedLog.Warning(JacRedLogCategories.Host,
                     $"{host}: FlareSolverr session recycle requested ({session.Name})");
-                await DestroySessionAsync(conf, session);
+                MarkForReplacement(session);
                 session.ConsecutiveBrowserTimeouts = 0;
-                await CreateSessionAsync(conf, session);
+                await EnsureSessionAsync(conf, session, slotDeadline);
             }
             catch (Exception ex)
             {
@@ -612,14 +640,15 @@ namespace JacRed.Infrastructure.Networking
             }
             finally
             {
+                ReleaseSlot(session);
                 session.Gate.Release();
             }
         }
 
-        static void TouchSession(FlareSolverrSettingsView conf, BrowserSession session)
+        static void TouchSession(BrowserSession session)
         {
             session.LastUse = DateTime.UtcNow;
-            ArmIdleTimer(conf);
+            ArmIdleTimer();
         }
 
         /// <summary>Same-session retries on browser timeout before escalating.</summary>
@@ -680,11 +709,11 @@ namespace JacRed.Infrastructure.Networking
             // Proxy только через PROXY_* у контейнера FlareSolverr — в body не шлём
             // (при session FlareSolverr всё равно игнорирует request proxy).
 
-            var root = await CallAsync(conf, payload, conf.MaxTimeoutMs + 30000);
+            var (root, timedOut) = await CallAsync(conf, payload, conf.MaxTimeoutMs + 30000);
 
             if (root == null)
             {
-                session.Alive = false;
+                MarkUnknown(session, timedOut);
                 return (FetchOutcome.BrowserFailed, null, "empty response / unreachable");
             }
 
@@ -761,9 +790,128 @@ namespace JacRed.Infrastructure.Networking
 
         #region сессия
 
+        static async Task<bool> EnsureSessionAsync(
+            FlareSolverrSettingsView conf, BrowserSession session, DateTime slotDeadline)
+        {
+            if (!await AcquireSlotAsync(conf, session, slotDeadline))
+                return false;
+
+            if (session.State == SessionState.Alive)
+                return true;
+
+            if (session.State == SessionState.Unknown)
+                await DestroySessionAsync(conf, session);
+
+            return await CreateSessionAsync(conf, session);
+        }
+
+        static async Task<bool> AcquireSlotAsync(
+            FlareSolverrSettingsView conf, BrowserSession session, DateTime deadline)
+        {
+            var refused = new HashSet<BrowserSession>();
+
+            while (true)
+            {
+                var victim = ClaimSlotOrVictim(conf, session, refused, out bool claimed, out bool busy);
+                if (claimed)
+                    return true;
+
+                if (victim != null)
+                {
+                    try
+                    {
+                        if (await DestroySessionAsync(conf, victim))
+                            JacRedLog.Warning(JacRedLogCategories.Host,
+                                $"FlareSolverr: сессия {victim.Name} закрыта, место занимает {session.Name}");
+                        else
+                            refused.Add(victim);
+                    }
+                    finally
+                    {
+                        victim.Gate.Release();
+                    }
+
+                    continue;
+                }
+
+                if (!busy || DateTime.UtcNow >= deadline)
+                {
+                    JacRedLog.Warning(JacRedLogCategories.Host,
+                        $"FlareSolverr: для {session.Name} нет свободного браузера (maxSessions {conf.MaxSessions})");
+                    return false;
+                }
+
+                await Task.Delay(SlotPoll);
+            }
+        }
+
+        static BrowserSession ClaimSlotOrVictim(
+            FlareSolverrSettingsView conf, BrowserSession session, HashSet<BrowserSession> refused,
+            out bool claimed, out bool busy)
+        {
+            claimed = false;
+            busy = false;
+
+            lock (_slotLock)
+            {
+                var others = _sessions.Values
+                    .Where(s => s != session && s.Occupied && s.SolverUrl == session.SolverUrl)
+                    .OrderBy(s => s.State == SessionState.Unknown ? 0 : 1)
+                    .ThenBy(s => s.LastUse)
+                    .ToList();
+
+                if (conf.MaxSessions == 0 || session.Occupied || others.Count < conf.MaxSessions)
+                {
+                    session.HoldsSlot = true;
+                    claimed = true;
+                    return null;
+                }
+
+                foreach (var other in others)
+                {
+                    if (refused.Contains(other))
+                        continue;
+
+                    if (other.Gate.Wait(0))
+                        return other;
+
+                    busy = true;
+                }
+
+                return null;
+            }
+        }
+
+        static void ReleaseSlot(BrowserSession session)
+        {
+            lock (_slotLock)
+                session.HoldsSlot = false;
+        }
+
+        static void MarkUnknown(BrowserSession session, bool mayAppearLater)
+        {
+            session.State = SessionState.Unknown;
+            session.MayAppearLater = mayAppearLater;
+            session.FailedDestroys = 0;
+            ArmIdleTimer();
+        }
+
+        static void MarkForReplacement(BrowserSession session)
+        {
+            if (session.State == SessionState.Alive)
+                MarkUnknown(session, mayAppearLater: false);
+        }
+
+        static void MarkClosed(BrowserSession session)
+        {
+            session.State = SessionState.Closed;
+            session.MayAppearLater = false;
+            session.FailedDestroys = 0;
+        }
+
         static async Task<bool> CreateSessionAsync(FlareSolverrSettingsView conf, BrowserSession session)
         {
-            var root = await CallAsync(conf, new Dictionary<string, object>
+            var (root, timedOut) = await CallAsync(conf, new Dictionary<string, object>
             {
                 ["cmd"] = "sessions.create",
                 ["session"] = session.Name
@@ -773,51 +921,130 @@ namespace JacRed.Infrastructure.Networking
                       (string.Equals(root.Value<string>("status"), "ok", StringComparison.OrdinalIgnoreCase)
                        || (root.Value<string>("message") ?? "").IndexOf("already exists", StringComparison.OrdinalIgnoreCase) >= 0);
 
-            session.Alive = ok;
-
             if (ok)
+            {
+                MarkClosed(session);
+                session.State = SessionState.Alive;
+                TouchSession(session);
                 JacRedLog.Warning(JacRedLogCategories.Host, $"FlareSolverr: сессия {session.Name} создана");
+            }
             else
+            {
+                MarkUnknown(session, timedOut);
                 JacRedLog.Error(JacRedLogCategories.Host, $"FlareSolverr: сессию {session.Name} создать не удалось: {root?.Value<string>("message")}");
+            }
 
             return ok;
         }
 
-        static async Task DestroySessionAsync(FlareSolverrSettingsView conf, BrowserSession session)
+        static async Task<bool> DestroySessionAsync(FlareSolverrSettingsView conf, BrowserSession session)
         {
-            await CallAsync(conf, new Dictionary<string, object>
+            var (root, _) = await CallAsync(conf, new Dictionary<string, object>
             {
                 ["cmd"] = "sessions.destroy",
                 ["session"] = session.Name
-            }, 60000);
+            }, (int)DestroyTimeout.TotalMilliseconds);
 
-            session.Alive = false;
+            bool removed = string.Equals(root?.Value<string>("status"), "ok", StringComparison.OrdinalIgnoreCase);
+            bool missing = (root?.Value<string>("message") ?? "").IndexOf("doesn't exist", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (removed || (missing && !session.MayAppearLater))
+            {
+                MarkClosed(session);
+                return true;
+            }
+
+            session.State = SessionState.Unknown;
+            session.FailedDestroys++;
+            ArmIdleTimer();
+
+            if (session.FailedDestroys < MaxFailedDestroys)
+                return false;
+
+            if (!missing)
+                JacRedLog.Error(JacRedLogCategories.Host,
+                    $"FlareSolverr: сессию {session.Name} не удалось закрыть за {MaxFailedDestroys} попытки, браузер мог остаться");
+            MarkClosed(session);
+            return false;
         }
 
-        static void ArmIdleTimer(FlareSolverrSettingsView conf)
-        {
-            if (conf.SessionIdleMinutes <= 0)
-                return;
-
-            _idleTimer ??= new Timer(_ => CloseIfIdle(), null, Timeout.Infinite, Timeout.Infinite);
-
-            var period = TimeSpan.FromMinutes(1);
-            _idleTimer.Change(period, period);
-        }
-
-        static void CloseIfIdle()
+        internal static async Task CloseLeftoversAsync(CancellationToken cancellationToken)
         {
             var settings = AppInit.conf?.flaresolverr;
-            if (settings == null || !settings.enable || string.IsNullOrWhiteSpace(settings.url)
-                || settings.sessionIdleMinutes <= 0)
+            if (settings == null || !settings.enable)
+                return;
+
+            var urls = new[] { settings.url, settings.crawlUrl }
+                .Where(u => !string.IsNullOrWhiteSpace(u))
+                .Distinct();
+
+            foreach (string url in urls)
+            {
+                var conf = new FlareSolverrSettingsView(settings, url);
+                var (root, _) = await CallAsync(conf, new Dictionary<string, object>
+                {
+                    ["cmd"] = "sessions.list"
+                }, (int)DestroyTimeout.TotalMilliseconds);
+
+                if (root?["sessions"] is not JArray names)
+                    continue;
+
+                foreach (string name in names.Select(n => n.Value<string>()).Where(IsOurSession))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await CloseLeftoverAsync(conf, SessionFor(url, name));
+                }
+            }
+        }
+
+        static bool IsOurSession(string name)
+            => name == SessionPrefix || (name?.StartsWith(SessionPrefix + "-", StringComparison.Ordinal) ?? false);
+
+        static async Task CloseLeftoverAsync(FlareSolverrSettingsView conf, BrowserSession session)
+        {
+            if (!session.Gate.Wait(0))
+                return;
+
+            try
+            {
+                if (session.Occupied)
+                    return;
+
+                MarkUnknown(session, mayAppearLater: false);
+
+                if (await DestroySessionAsync(conf, session))
+                    JacRedLog.Warning(JacRedLogCategories.Host,
+                        $"FlareSolverr: сессия {session.Name} осталась от прошлого запуска, закрыта");
+            }
+            finally
+            {
+                session.Gate.Release();
+            }
+        }
+
+        static void ArmIdleTimer()
+        {
+            if (_idleTimer != null)
+                return;
+
+            lock (_slotLock)
+                _idleTimer ??= new Timer(_ => _ = CloseIfIdle(), null, IdleTick, IdleTick);
+        }
+
+        static bool ShouldClose(BrowserSession session, int idleMinutes)
+            => session.State == SessionState.Unknown
+               || (session.State == SessionState.Alive && idleMinutes > 0
+                   && DateTime.UtcNow >= session.LastUse.AddMinutes(idleMinutes));
+
+        static async Task CloseIfIdle()
+        {
+            var settings = AppInit.conf?.flaresolverr;
+            if (settings == null || !settings.enable || string.IsNullOrWhiteSpace(settings.url))
                 return;
 
             foreach (var session in _sessions.Values)
             {
-                if (!session.Alive)
-                    continue;
-
-                if (DateTime.UtcNow < session.LastUse.AddMinutes(settings.sessionIdleMinutes))
+                if (string.IsNullOrWhiteSpace(session.SolverUrl) || !ShouldClose(session, settings.sessionIdleMinutes))
                     continue;
 
                 if (!session.Gate.Wait(0))
@@ -825,21 +1052,14 @@ namespace JacRed.Infrastructure.Networking
 
                 try
                 {
-                    var sessionConf = string.IsNullOrWhiteSpace(session.SolverUrl)
-                        ? default
-                        : new FlareSolverrSettingsView(settings, session.SolverUrl);
-                    if (sessionConf.Url == null)
+                    if (!ShouldClose(session, settings.sessionIdleMinutes))
                         continue;
 
-                    CallAsync(sessionConf, new Dictionary<string, object>
-                    {
-                        ["cmd"] = "sessions.destroy",
-                        ["session"] = session.Name
-                    }, 60000).GetAwaiter().GetResult();
+                    bool wasAlive = session.State == SessionState.Alive;
 
-                    session.Alive = false;
-                    JacRedLog.Warning(JacRedLogCategories.Host,
-                        $"FlareSolverr: сессия {session.Name} закрыта по простою, память освобождена");
+                    if (await DestroySessionAsync(new FlareSolverrSettingsView(settings, session.SolverUrl), session) && wasAlive)
+                        JacRedLog.Warning(JacRedLogCategories.Host,
+                            $"FlareSolverr: сессия {session.Name} закрыта по простою, память освобождена");
                 }
                 catch (Exception ex)
                 {
@@ -854,7 +1074,7 @@ namespace JacRed.Infrastructure.Networking
 
         #endregion
 
-        static async Task<JObject> CallAsync(FlareSolverrSettingsView conf, Dictionary<string, object> payload, int timeoutMs)
+        static async Task<(JObject root, bool timedOut)> CallAsync(FlareSolverrSettingsView conf, Dictionary<string, object> payload, int timeoutMs)
         {
             try
             {
@@ -862,12 +1082,12 @@ namespace JacRed.Infrastructure.Networking
                 using var content = new StringContent(JsonConvert.SerializeObject(payload), Encoding.UTF8, "application/json");
                 using var response = await client.PostAsync(conf.Url, content);
 
-                return JObject.Parse(await response.Content.ReadAsStringAsync());
+                return (JObject.Parse(await response.Content.ReadAsStringAsync()), false);
             }
             catch (Exception ex)
             {
                 JacRedLog.Error(JacRedLogCategories.Host, $"FlareSolverr недоступен: {ex.GetType().Name}: {ex.Message}");
-                return null;
+                return (null, ex is OperationCanceledException);
             }
         }
     }

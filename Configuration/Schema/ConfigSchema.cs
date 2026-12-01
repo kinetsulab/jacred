@@ -147,6 +147,7 @@ namespace JacRed.Configuration.Schema
                         Field("flaresolverr.crawlUrl", "string", "Crawl URL", "Второй FlareSolverr для ParseAll/UpdateTasks. Пусто — тот же url"),
                         Field("flaresolverr.maxTimeoutMs", "int", "Таймаут (мс)", "Первая страница / challenge+retry (~5 мин)", min: 1000),
                         Field("flaresolverr.sessionIdleMinutes", "int", "Idle сессии (мин)", "Закрыть Chromium после простоя (дефолт 120; keep-alive cron чаще)", min: 0),
+                        Field("flaresolverr.maxSessions", "int", "Браузеров одновременно", "На один адрес FlareSolverr; лишний закрывается (дефолт 1, 0 — без ограничения)", min: 0),
                         Field("flaresolverr.browserTimeoutRetries", "int", "Retry на timeout", "Same-session retry до recycle (дефолт 1)", min: 0),
                         Field("flaresolverr.recycleAfterTimeouts", "int", "Recycle после N timeout", "Destroy сессии после N подряд browser timeout (дефолт 3)", min: 1),
                         Field("flaresolverr.guardedHours", "int", "Guarded hours", "Сколько помнить CF на хосте", min: 1),

@@ -43,6 +43,12 @@ namespace JacRed.Models.AppConf
         public int sessionIdleMinutes { get; set; } = 120;
 
         /// <summary>
+        /// Сколько браузеров держать одновременно на одном адресе FlareSolverr.
+        /// Лишний закрывается, давно не нужный первым. 0 — без ограничения.
+        /// </summary>
+        public int maxSessions { get; set; } = 1;
+
+        /// <summary>
         /// Повторы того же request.get в той же сессии при browser timeout
         /// (chromedriver hang), до destroy.
         /// </summary>

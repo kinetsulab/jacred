@@ -29,6 +29,7 @@ flaresolverr:
   crawlUrl: http://127.0.0.1:8193/v1  # второй экземпляр для ParseAll; пусто — тот же url
   maxTimeoutMs: 300000             # 5 минут на решение challenge
   sessionIdleMinutes: 120          # держать сессию Chromium живой
+  maxSessions: 1                   # браузеров одновременно на один адрес; 0 — без ограничения
   browserTimeoutRetries: 1         # повторить в той же сессии
   recycleAfterTimeouts: 3          # пересоздать сессию после N таймаутов подряд
   guardedHours: 6
@@ -62,6 +63,10 @@ cffetch:
 
 <ParamField path="sessionIdleMinutes" type="number">
   Время неактивности сессии Chromium перед удалением. Держите 120+ чтобы минимизировать пересоздания.
+</ParamField>
+
+<ParamField path="maxSessions" type="number">
+  Сколько браузеров держать одновременно на одном адресе FlareSolverr (каждый около 700 МБ). Когда место занято, закрывается давно не использованный; если все заняты, запрос ждёт до двух минут и завершается неудачей. 0 — без ограничения.
 </ParamField>
 
 <ParamField path="recycleAfterTimeouts" type="number">

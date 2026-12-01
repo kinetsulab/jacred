@@ -137,6 +137,7 @@ namespace JacRed
             builder.Services.AddHostedService<FileDbWorker>();
             builder.Services.AddHostedService<TracksWorker>();
             builder.Services.AddHostedService<ParseAllResumeWorker>();
+            builder.Services.AddHostedService<SolverSessionCleanupWorker>();
 
             builder.Services.AddJacRedTrackers();
             builder.Services.AddJacRedSwagger();
